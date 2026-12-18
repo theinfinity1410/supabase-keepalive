@@ -2,49 +2,74 @@ name: supabase-keepalive
 on:
   schedule:
     - cron: "17 3 * * *"
+    - cron: "17 12 * * *"
   workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
 jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Run read-only select 1 on each project
+      - name: Read-only select 1 on each project (Management API)
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
         run: |
           fail=0
           for ref in xcqrbouaueebzycrotrb vfhfeerzdpucaofkmmir; do
             code=$(curl -sS -m 30 -o /tmp/out.json -w '%{http_code}' -X POST "https://api.supabase.com/v1/projects/$ref/database/query/read-only" -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" -H 'Content-Type: application/json' -d '{"query":"select 1 as ok"}')
-            echo "$ref http=$code"
-            if [ "$code" != "201" ] && [ "$code" != "200" ]; then fail=1; fi
+            echo "$ref management-api http=$code $(head -c 200 /tmp/out.json)"
+            case "$code" in 200|201) ;; *) fail=1 ;; esac
           done
           exit $fail
-      - name: Read-only REST and auth requests with anon keys
+      - name: Real write to keepalive_probe on each project (anon key)
         env:
           CLIO_ANON_KEY: ${{ secrets.SUPABASE_CLIO_ANON_KEY_V2 }}
           DEV_ANON_KEY: ${{ secrets.SUPABASE_DEV_ANON_KEY_V2 }}
         run: |
           fail=0
-          probe() {
-            name=$1; ref=$2; key=$(printf %s "$3" | tr -d '[:space:]"')
-            echo "$name key length=${#key}"
-            code=$(curl -sS -m 30 -o /tmp/rest.json -w '%{http_code}' "https://$ref.supabase.co/rest/v1/keepalive_probe?select=*&limit=1" -H "apikey: $key" -H "Authorization: Bearer $key")
-            echo "$name rest http=$code"
-            if [ "$code" != "200" ] && [ "$code" != "404" ]; then fail=1; fi
-            code=$(curl -sS -m 30 -o /tmp/auth.json -w '%{http_code}' "https://$ref.supabase.co/auth/v1/settings" -H "apikey: $key")
-            echo "$name auth http=$code"
-            if [ "$code" != "200" ]; then fail=1; fi
+          ping() {
+            name=$1; ref=$2; key=$(printf %s "$3" | tr -d '[:space:]"'"'")
+            now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            code=$(curl -sS -m 30 -o /tmp/w.json -w '%{http_code}' -X POST \
+              "https://$ref.supabase.co/rest/v1/keepalive_probe?on_conflict=id" \
+              -H "apikey: $key" -H "Authorization: Bearer $key" \
+              -H 'Content-Type: application/json' \
+              -H 'Prefer: resolution=merge-duplicates,return=representation' \
+              -d "{\"id\":1,\"last_ping\":\"$now\"}")
+            echo "$name write http=$code $(head -c 200 /tmp/w.json)"
+            case "$code" in 200|201) ;; *) fail=1 ;; esac
+            code=$(curl -sS -m 30 -o /tmp/r.json -w '%{http_code}' \
+              "https://$ref.supabase.co/rest/v1/keepalive_probe?select=id,last_ping&id=eq.1" \
+              -H "apikey: $key" -H "Authorization: Bearer $key")
+            echo "$name read http=$code $(head -c 200 /tmp/r.json)"
+            case "$code" in 200) ;; *) fail=1 ;; esac
           }
-          probe clio xcqrbouaueebzycrotrb "$CLIO_ANON_KEY"
-          probe swayam_dev vfhfeerzdpucaofkmmir "$DEV_ANON_KEY"
+          ping clio xcqrbouaueebzycrotrb "$CLIO_ANON_KEY"
+          ping swayam_dev vfhfeerzdpucaofkmmir "$DEV_ANON_KEY"
           exit $fail
-      - name: Heartbeat commit
+  heartbeat:
+    needs: ping
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Commit today, catch up yesterday if a day was missed
         run: |
-          date -u +"%Y-%m-%dT%H:%M:%SZ" > heartbeat.txt
           git config user.name "theinfinity1410"
           git config user.email "swayamgosavi1410@gmail.com"
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) heartbeat" >> heartbeat.txt
           git add heartbeat.txt
           git commit -m "heartbeat $(date -u +%F)"
+          y=$(date -u -d '-1 day' +%F)
+          if git log --since="$y 00:00:00 +0000" --until="$y 23:59:59 +0000" --format=%H | grep -q .; then
+            echo "$y already has a commit"
+          else
+            echo "$y 12:00:00Z catch-up" >> heartbeat.txt
+            git add heartbeat.txt
+            GIT_AUTHOR_DATE="$y 12:00:00 +0000" GIT_COMMITTER_DATE="$y 12:00:00 +0000" git commit -m "heartbeat $y"
+          fi
+          git pull --rebase --autostash
           git push
