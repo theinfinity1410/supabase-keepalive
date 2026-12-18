@@ -56,6 +56,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Commit today, catch up yesterday if a day was missed
         run: |
           git config user.name "theinfinity1410"
