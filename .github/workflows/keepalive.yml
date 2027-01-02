@@ -25,6 +25,7 @@ jobs:
           done
           exit $fail
       - name: Real write to keepalive_probe on each project (anon key)
+        if: ${{ !cancelled() }}
         env:
           CLIO_ANON_KEY: ${{ secrets.SUPABASE_CLIO_ANON_KEY_V2 }}
           DEV_ANON_KEY: ${{ secrets.SUPABASE_DEV_ANON_KEY_V2 }}
